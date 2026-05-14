@@ -17,11 +17,16 @@
 #if defined(__APPLE__)
 #include <copyfile.h>
 #endif
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -32,6 +37,83 @@
 #include "tools/worker/worker_protocol.h"
 
 namespace {
+
+// RAII helper for the Bitrise WorkRequest extensions (`working_directory` and
+// `env`). Constructor applies the per-action cwd / env overrides; destructor
+// restores the worker's prior cwd / env. Safe to instantiate even when the
+// extensions are unset — in that case it's a no-op.
+//
+// Both chdir and setenv are process-global. The persistent-worker dispatch
+// loop in compile_with_worker.cc is single-threaded (one WorkRequest in
+// flight at a time per worker process), so process-global state is fine.
+// Callers that want concurrency run multiple worker processes side by side.
+class WorkRequestEnvironment {
+ public:
+  explicit WorkRequestEnvironment(
+      const bazel_rules_swift::worker_protocol::WorkRequest& request,
+      std::ostringstream& diagnostics_stream)
+      : diagnostics_stream_(diagnostics_stream),
+        applied_chdir_(false) {
+    // 1. Apply working_directory override, if any.
+    if (!request.working_directory.empty()) {
+      std::error_code ec;
+      saved_cwd_ = std::filesystem::current_path(ec);
+      if (ec) {
+        diagnostics_stream_ << "swift_worker: getcwd failed: " << ec.message()
+                            << "\n";
+      } else if (chdir(request.working_directory.c_str()) != 0) {
+        diagnostics_stream_ << "swift_worker: chdir(" << request.working_directory
+                            << ") failed: " << strerror(errno) << "\n";
+      } else {
+        applied_chdir_ = true;
+      }
+    }
+
+    // 2. Apply env overrides, recording prior values so we can restore them.
+    for (const auto& [key, value] : request.env) {
+      const char* prev = getenv(key.c_str());
+      saved_env_.emplace(key, prev != nullptr ? std::optional<std::string>(prev)
+                                              : std::nullopt);
+      if (setenv(key.c_str(), value.c_str(), /*overwrite=*/1) != 0) {
+        diagnostics_stream_ << "swift_worker: setenv(" << key
+                            << ") failed: " << strerror(errno) << "\n";
+      }
+    }
+  }
+
+  ~WorkRequestEnvironment() {
+    // Restore env (reverse of construction): unset keys we added, restore
+    // values for keys we replaced.
+    for (const auto& [key, prev] : saved_env_) {
+      if (prev.has_value()) {
+        (void)setenv(key.c_str(), prev->c_str(), /*overwrite=*/1);
+      } else {
+        (void)unsetenv(key.c_str());
+      }
+    }
+    // Restore cwd.
+    if (applied_chdir_) {
+      std::error_code ec;
+      std::filesystem::current_path(saved_cwd_, ec);
+      if (ec) {
+        diagnostics_stream_
+            << "swift_worker: failed to restore cwd to " << saved_cwd_ << ": "
+            << ec.message() << "\n";
+      }
+    }
+  }
+
+  WorkRequestEnvironment(const WorkRequestEnvironment&) = delete;
+  WorkRequestEnvironment& operator=(const WorkRequestEnvironment&) = delete;
+
+ private:
+  std::ostringstream& diagnostics_stream_;
+  std::filesystem::path saved_cwd_;
+  bool applied_chdir_;
+  // For each env var we touched, the value it had before (nullopt if it
+  // didn't exist).
+  std::map<std::string, std::optional<std::string>> saved_env_;
+};
 
 bool copy_file(const std::filesystem::path& from,
                const std::filesystem::path& to, std::error_code& ec) noexcept {
@@ -120,6 +202,14 @@ WorkProcessor::WorkProcessor(const std::vector<std::string>& args,
 void WorkProcessor::ProcessWorkRequest(
     const bazel_rules_swift::worker_protocol::WorkRequest& request,
     bazel_rules_swift::worker_protocol::WorkResponse& response) {
+  std::ostringstream stderr_stream;
+
+  // Apply Bitrise WorkRequest extensions (working_directory, env). RAII:
+  // the destructor restores the worker's prior cwd / env on every return
+  // path below. For stock Bazel requests both fields are empty and this is
+  // a no-op.
+  WorkRequestEnvironment work_request_env(request, stderr_stream);
+
   std::vector<std::string> processed_args(universal_args_);
 
   // Bazel's worker spawning strategy reads the arguments from the params file
@@ -207,8 +297,6 @@ void WorkProcessor::ProcessWorkRequest(
 
   processed_args.push_back("@" + params_file->GetPath());
   params_file_stream.close();
-
-  std::ostringstream stderr_stream;
 
   if (is_incremental) {
     std::set<std::string> dir_paths;

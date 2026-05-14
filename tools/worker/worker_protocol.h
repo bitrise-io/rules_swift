@@ -16,6 +16,7 @@
 #define BUILD_BAZEL_RULES_SWIFT_TOOLS_WORKER_WORKER_PROTOCOL_H_
 
 #include <iostream>
+#include <map>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
@@ -65,6 +66,35 @@ struct WorkRequest {
   // This is empty for singleplex workers, which use their current working
   // directory directly.
   std::string sandbox_dir;
+
+  // ---------------------------------------------------------------------------
+  // Bitrise extensions (non-standard).
+  //
+  // These two fields are not part of Bazel's stock persistent-worker protocol.
+  // They are sent by clients that drive this worker from a context where the
+  // worker's process-global cwd and env don't match the action's. The
+  // canonical use case is a "compile-server daemon" that holds a long-lived
+  // worker process serving compile requests on behalf of many actions on a
+  // remote-execution worker (Buildbarn). The daemon's launchd-supplied cwd
+  // and env are wrong for any individual action; per-action values arrive
+  // through these fields.
+  //
+  // Stock Bazel never sets these (its on-host persistent worker shares cwd
+  // and env with the action), so the worker's behavior in the no-extensions
+  // case is unchanged. Clients that don't set these get `j.value(..., "")`
+  // and `j.value(..., empty_map)` defaults, which mean "no change".
+  // ---------------------------------------------------------------------------
+
+  // Absolute path the worker should chdir(2) to before invoking swift-driver,
+  // restoring its previous cwd after the swift-driver subprocess exits.
+  // Empty means "leave cwd alone".
+  std::string working_directory;
+
+  // Environment variable overrides for this action. The worker setenv()s
+  // each key=value before invoking swift-driver, then unsetenv()s on the
+  // way out, restoring any prior value the worker had for that key. The
+  // map being empty means "use the worker's existing environment".
+  std::map<std::string, std::string> env;
 };
 
 // A message sent from the worker back to Bazel when it has finished its work on

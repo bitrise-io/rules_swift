@@ -40,6 +40,11 @@ void from_json(const ::nlohmann::json& j, WorkRequest& work_request) {
   work_request.cancel = j.value("cancel", false);
   work_request.verbosity = j.value("verbosity", 0);
   work_request.sandbox_dir = j.value("sandboxDir", "");
+
+  // Bitrise extensions. Empty defaults mean "no change" — stock Bazel
+  // requests omit these and behave exactly as before.
+  work_request.working_directory = j.value("workingDirectory", "");
+  work_request.env = j.value("env", std::map<std::string, std::string>());
 }
 
 // Populates a JSON object with values from an `WorkResponse`. This function
