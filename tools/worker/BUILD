@@ -152,11 +152,33 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "compile_server_client",
+    srcs = ["compile_server_client.cc"],
+    hdrs = ["compile_server_client.h"],
+    copts = select({
+        "//tools:clang-cl": [
+            "-Xclang=-fno-split-cold-code",
+            "/std:c++17",
+        ],
+        "//tools:msvc": [
+            "/std:c++17",
+        ],
+        "//conditions:default": [
+            "-std=c++17",
+        ],
+    }),
+    deps = [
+        "@com_github_nlohmann_json//:json",
+    ],
+)
+
 cc_binary(
     name = "worker",
     srcs = ["worker_main.cc"],
     visibility = ["//visibility:public"],
     deps = [
+        ":compile_server_client",
         ":compile_with_worker",
         ":compile_without_worker",
         "@bazel_tools//tools/cpp/runfiles",

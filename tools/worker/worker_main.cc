@@ -19,6 +19,7 @@
 
 #include "tools/common/process.h"
 #include "tools/cpp/runfiles/runfiles.h"
+#include "tools/worker/compile_server_client.h"
 #include "tools/worker/compile_with_worker.h"
 #include "tools/worker/compile_without_worker.h"
 
@@ -46,6 +47,30 @@ int main(int argc, char* argv[]) {
   }
 
   auto args = std::vector<std::string>(argv + 1, argv + argc);
+
+  // Bitrise compile-server forwarding shim.
+  //
+  // When SWIFTC_COMPILE_SERVER_SOCKET is set in the environment, forward
+  // this action's argv (plus current cwd and env) to a long-lived
+  // "compile-server" daemon listening on that unix socket, and exit with
+  // the daemon's response. This is what amortizes worker-process startup
+  // across many actions on a Buildbarn RBE worker.
+  //
+  // The supervisor's own children are exempted via SWIFTC_COMPILE_SERVER_CHILD
+  // (the supervisor sets that env when spawning each child). Local Bazel's
+  // --persistent_worker mode is also exempted — it has its own amortization.
+  //
+  // On any client-side failure (socket missing, IO error, bad response),
+  // ForwardToCompileServer returns negative and we fall through to the
+  // existing local execution path (decision D7 in
+  // bitrise-io/rbe-experiments/option-b-phase1-plan.md). This makes the
+  // daemon a perf opt-in, never a build-correctness dependency.
+  if (bazel_rules_swift::compile_server_client::ShouldForward(args)) {
+    int forwarded =
+        bazel_rules_swift::compile_server_client::ForwardToCompileServer(args);
+    if (forwarded >= 0) return forwarded;
+    // negative: fall through to local execution
+  }
 
   // When Bazel invokes a tool in persistent worker mode, it includes the flag
   // "--persistent_worker" on the command line (typically the first argument,
